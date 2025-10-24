@@ -1,36 +1,111 @@
-# This is a basic workflow to help you get started with Actions
+name: Create AWS RDS PostgreSQL 16
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      DB_IDENTIFIER:
+        description: "Unique DB instance identifier"
+        required: true
+        default: "pg16-demo"
+      DB_NAME:
+        description: "Initial database name"
+        required: true
+        default: "appdb"
+      DB_INSTANCE_CLASS:
+        description: "RDS instance class (e.g., db.t4g.micro)"
+        required: true
+        default: "db.t4g.micro"
+      DB_STORAGE_GB:
+        description: "Allocated storage in GB"
+        required: true
+        default: "20"
+      PUBLICLY_ACCESSIBLE:
+        description: "Allow public access? (true/false)"
+        required: true
+        default: "false"
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  create-postgres:
     runs-on: ubuntu-latest
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    # Read credentials + config from GitHub Secrets (set these in your repo settings)
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      # DB admin credentials (store as secrets!)
+      DB_USERNAME: ${{ secrets.DB_USERNAME }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      # Networking (these must exist already)
+      VPC_SG_ID: ${{ secrets.VPC_SG_ID }}                  # e.g., sg-0123456789abcdef0
+      DB_SUBNET_GROUP: ${{ secrets.DB_SUBNET_GROUP }}      # e.g., my-private-subnets
+
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Install AWS CLI deps (jq for parsing)
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          sudo apt-get update -y
+          sudo apt-get install -y jq
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ env.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ env.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create RDS PostgreSQL 16 instance
+        id: create
+        shell: bash
+        env:
+          DB_IDENTIFIER: ${{ github.event.inputs.DB_IDENTIFIER }}
+          DB_NAME: ${{ github.event.inputs.DB_NAME }}
+          DB_INSTANCE_CLASS: ${{ github.event.inputs.DB_INSTANCE_CLASS }}
+          DB_STORAGE_GB: ${{ github.event.inputs.DB_STORAGE_GB }}
+          PUBLICLY_ACCESSIBLE: ${{ github.event.inputs.PUBLICLY_ACCESSIBLE }}
+        run: |
+          set -euo pipefail
+
+          echo "Creating RDS instance: ${DB_IDENTIFIER} (PostgreSQL 16)"
+          aws rds create-db-instance \
+            --db-instance-identifier "${DB_IDENTIFIER}" \
+            --db-name "${DB_NAME}" \
+            --db-instance-class "${DB_INSTANCE_CLASS}" \
+            --engine postgres \
+            --engine-version "16" \
+            --allocated-storage "${DB_STORAGE_GB}" \
+            --master-username "${DB_USERNAME}" \
+            --master-user-password "${DB_PASSWORD}" \
+            --vpc-security-group-ids "${VPC_SG_ID}" \
+            --db-subnet-group-name "${DB_SUBNET_GROUP}" \
+            --publicly-accessible "${PUBLICLY_ACCESSIBLE}" \
+            --storage-type gp3 \
+            --backup-retention-period 7 \
+            --deletion-protection \
+            --auto-minor-version-upgrade
+
+          echo "Waiting for DB to become available..."
+          aws rds wait db-instance-available --db-instance-identifier "${DB_IDENTIFIER}"
+
+          echo "Fetching endpoint..."
+          DESC_JSON="$(aws rds describe-db-instances --db-instance-identifier "${DB_IDENTIFIER}")"
+          ENDPOINT="$(echo "$DESC_JSON" | jq -r '.DBInstances[0].Endpoint.Address')"
+          PORT="$(echo "$DESC_JSON" | jq -r '.DBInstances[0].Endpoint.Port')"
+          ARN="$(echo "$DESC_JSON" | jq -r '.DBInstances[0].DBInstanceArn')"
+
+          echo "db_endpoint=${ENDPOINT}" >> "$GITHUB_OUTPUT"
+          echo "db_port=${PORT}" >> "$GITHUB_OUTPUT"
+          echo "db_arn=${ARN}" >> "$GITHUB_OUTPUT"
+
+          echo "RDS created. Endpoint: ${ENDPOINT}:${PORT}"
+
+      - name: Show connection info (masked)
+        run: |
+          echo "Endpoint: ${{ steps.create.outputs.db_endpoint }}"
+          echo "Port:     ${{ steps.create.outputs.db_port }}"
+          echo "DB Name:  ${{ github.event.inputs.DB_NAME }}"
+          echo
+          echo "Sample psql command:"
+          echo "  PGPASSWORD='***' psql \\"
+          echo "    -h ${{ steps.create.outputs.db_endpoint }} \\"
+          echo "    -p ${{ steps.create.outputs.db_port }} \\"
+          echo "    -U $DB_USERNAME -d ${{ github.event.inputs.DB_NAME }}"
